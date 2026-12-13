@@ -13,6 +13,7 @@ import streamlit as st
 import core
 from lessons.hnsw import render_hnsw_lesson
 from lessons.ivf import render_ivf_lesson
+from lessons.lsh import render_lsh_lesson
 
 # ---------------------------------------------------------------------------
 # Page Config & Design System
@@ -316,7 +317,8 @@ if "minilm_reduction" not in st.session_state:
 LESSON_FLAT = "1. Flat (IndexFlat)"
 LESSON_IVF = "2. IVF Flat (IndexIVFFlat)"
 LESSON_HNSW = "3. HNSW (IndexHNSWFlat)"
-ACTIVE_LESSONS = [LESSON_FLAT, LESSON_IVF, LESSON_HNSW]
+LESSON_LSH = "4. LSH (IndexLSH)"
+ACTIVE_LESSONS = [LESSON_FLAT, LESSON_IVF, LESSON_HNSW, LESSON_LSH]
 
 if "active_lesson" not in st.session_state:
     st.session_state.active_lesson = LESSON_FLAT
@@ -605,10 +607,6 @@ with st.sidebar:
         label_visibility="collapsed",
     )
     st.session_state.active_lesson = selected_lesson
-    st.markdown(
-        '<div class="vl-roadmap-item vl-roadmap-soon">4. LSH (IndexLSH) &nbsp;·&nbsp; Coming next</div>',
-        unsafe_allow_html=True,
-    )
 
     st.markdown("---")
     st_ready = core.is_sentence_transformers_available()
@@ -691,20 +689,28 @@ with st.sidebar:
         )
 
     st.markdown("---")
-    st.markdown("**Similarity / Distance Metric**")
-    metric_index = (
-        core.METRIC_OPTIONS.index(st.session_state.metric_mode)
-        if st.session_state.metric_mode in core.METRIC_OPTIONS
-        else 0
-    )
-    selected_metric = st.radio(
-        "Choose comparison metric",
-        options=core.METRIC_OPTIONS,
-        index=metric_index,
-        label_visibility="collapsed",
-    )
-    st.session_state.metric_mode = selected_metric
-    st.caption(str(core.METRIC_METADATA[selected_metric]["description"]))
+    selected_metric = st.session_state.metric_mode
+    if selected_lesson == LESSON_LSH:
+        st.markdown("**Similarity / Distance Metric**")
+        st.caption(
+            "**Hamming Distance** (fixed for `IndexLSH` — counts differing bits in binary codes; "
+            "Cosine / Dot Product / Euclidean L2 do not apply here)."
+        )
+    else:
+        st.markdown("**Similarity / Distance Metric**")
+        metric_index = (
+            core.METRIC_OPTIONS.index(st.session_state.metric_mode)
+            if st.session_state.metric_mode in core.METRIC_OPTIONS
+            else 0
+        )
+        selected_metric = st.radio(
+            "Choose comparison metric",
+            options=core.METRIC_OPTIONS,
+            index=metric_index,
+            label_visibility="collapsed",
+        )
+        st.session_state.metric_mode = selected_metric
+        st.caption(str(core.METRIC_METADATA[selected_metric]["description"]))
 
     max_k = max(1, len(corpus_preview))
     top_k = st.slider("Top-K results to retrieve", min_value=1, max_value=max_k, value=min(3, max_k))
@@ -714,6 +720,7 @@ with st.sidebar:
     hnsw_m = 4
     hnsw_efc = 16
     hnsw_efs = 16
+    lsh_nbits = 16
     show_exact_baseline = False
     if selected_lesson == LESSON_IVF:
         st.markdown("---")
@@ -770,6 +777,24 @@ with st.sidebar:
         )
         st.button("Load 16-sentence preset", on_click=_load_preset_16, width="stretch")
         st.button("Load 56-sentence preset (deeper graph)", on_click=_load_preset_56, width="stretch")
+    elif selected_lesson == LESSON_LSH:
+        st.markdown("---")
+        st.markdown("**LSH Parameters**")
+        lsh_nbits = st.slider(
+            "Binary code length (nbits)",
+            min_value=4,
+            max_value=128,
+            value=16,
+            step=4,
+            help="Number of random hyperplane bits stored per vector (ceil(nbits/8) bytes).",
+        )
+        show_exact_baseline = st.checkbox(
+            "Compare exact Cosine baseline & Recall@K",
+            value=False,
+            help="Optional separate exact Cosine Flat search to compare against LSH Hamming ranking.",
+        )
+        st.button("Load 16-sentence preset", on_click=_load_preset_16, width="stretch")
+        st.button("Load 56-sentence preset", on_click=_load_preset_56, width="stretch")
 
     st.markdown("---")
     st.button("Reset sample sentences & query", on_click=_reset_defaults, width="stretch")
@@ -801,6 +826,17 @@ if selected_lesson == LESSON_HNSW:
         m=hnsw_m,
         ef_construction=hnsw_efc,
         ef_search=hnsw_efs,
+        show_exact_baseline=show_exact_baseline,
+    )
+    st.stop()
+
+if selected_lesson == LESSON_LSH:
+    render_lsh_lesson(
+        selected_mode=selected_mode,
+        target_dim=target_dim,
+        reduction_method=reduction_method,
+        top_k=top_k,
+        nbits=lsh_nbits,
         show_exact_baseline=show_exact_baseline,
     )
     st.stop()

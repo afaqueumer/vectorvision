@@ -2,16 +2,13 @@
 
 VectorVision is a local, interactive Streamlit playground that teaches how vector indexes are **built, stored, and queried** from first principles.
 
-## Current Milestone: Lesson 01 — Flat Index (`IndexFlatIP`)
-Sets the reusable **6-part Index Lesson Standard**:
-1. **Curated Sample Corpus & Editable Query**
-2. **Hero Algorithm Image** (`assets/flat_index_flow.png`)
-3. **Structured Flow Diagram & Precise Definitions**
-4. **Build & Storage Walkthrough** (stored `(N, D)` matrix, hash slot/collision inspector, worked L2 normalization math)
-5. **Query & Retrieval Walkthrough** (ranked results + interactive element-wise dot product calculation)
-6. **Interactive Plotly Visualizations** (similarity score bar chart, 2D PCA semantic map with query rays, vector & query heatmap)
+## All 4 Lessons Included (7-Part Standard)
+1. **Flat (`IndexFlatIP` / `IndexFlatL2`)** — Exact brute-force scan in `(N, D)` matrix with Cosine, Dot Product, and Euclidean (L2) switching, side-by-side metric comparison, and scaling calculator.
+2. **IVF Flat (`IndexIVFFlat`)** — K-means centroids, inverted list buckets, `nlist` / `nprobe` controls, two-stage routing & candidate scan, and optional exact Recall@K check.
+3. **HNSW (`IndexHNSWFlat`)** — Multi-layer proximity graph extracted directly from FAISS (`entry_point`, levels, real stored neighbor links), interactive **3D multi-layer graph**, 2D layer slice, and degree distribution.
+4. **LSH (`IndexLSH`)** — Random-hyperplane binary codes, exact `0`/`1` bit matrix & XOR bit-flip inspector, Hamming distance ranking, binary heatmap, and compression ratio vs. float32 Flat.
 
-Upcoming lessons using the same template: **IVF (`IndexIVFFlat`)**, **HNSW (`IndexHNSWFlat`)**, and **LSH (`IndexLSH`)**.
+Every lesson follows the same **7-part learning arc**: curated corpus & query → bespoke generated hero diagram → flow & definitions → build & storage tables → query & worked math → interactive Plotly visuals → live runnable Python code & output + key takeaways.
 
 ## Quickstart (macOS / Python 3.12 + `uv`)
 
@@ -22,17 +19,8 @@ uv run streamlit run app.py --server.address 127.0.0.1 --browser.gatherUsageStat
 
 ## Embedding Modes & Dimension Slider
 
-1. **Semantic Search — `all-MiniLM-L6-v2` (default, Hugging Face):** Encodes real 384-D sentence-level semantic vectors locally. Use the **Represented dimensions (`D`)** slider (`2` to `min(N, 384)`, default **`6`**) to compress with corpus-fitted PCA, or toggle **Use full native 384-D vectors**.
-2. **Transparent Math — `HashingVectorizer` (8 or 10 dims):** Counts words/bigrams into hash slots with collision inspection (lexical matching, zero pretrained model).
-
-## Similarity / Distance Metrics
-
-Switch live in the sidebar to see how storage and math change:
-- **Cosine Similarity** (`IndexFlatIP` on **L2-normalized** vectors; higher = closer)
-- **Dot Product / Inner Product** (`IndexFlatIP` on **raw** vectors; sensitive to magnitude; higher = closer)
-- **Euclidean Distance (L2)** (`IndexFlatL2` on **raw** vectors; lower = closer, with `√` taken from FAISS's squared L2 output for display)
-
-`sentence-transformers` downloads `all-MiniLM-L6-v2` (~90 MB) into the local Hugging Face cache on first run; subsequent runs work offline.
+1. **Semantic Search — `all-MiniLM-L6-v2` (default, Hugging Face):** Real 384-D sentence-level semantic vectors cached locally. Choose **`First D dims (truncate)`** (`2..384`), **`PCA (max variance)`** (`2..min(N, 384)`), or **full native 384-D**.
+2. **Transparent Math — `HashingVectorizer` (10 dims):** Counts words/bigrams into 10 hash slots with collision inspection (zero pretrained model).
 
 ## Run Tests
 

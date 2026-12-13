@@ -388,6 +388,45 @@ class HNSWSearchResult:
     query_vector: np.ndarray
 
 
+@dataclass
+class LSHIndexArtifact:
+    """Built FAISS IndexLSH plus exact binary codes & compression stats."""
+
+    index: faiss.IndexLSH
+    nbits: int
+    code_size_bytes: int
+    uses_normalization: bool
+    corpus_texts: list[str]
+    corpus_embeddings: EmbeddingResult
+    stored_vectors: np.ndarray  # float32 (N, D) used to encode binary codes
+    packed_codes: np.ndarray  # uint8 (N, code_size_bytes)
+    binary_bits: np.ndarray  # uint8 (N, nbits) values in {0, 1}
+    code_strings: list[str]  # e.g. ["10110010", ...]
+    ntotal: int
+    dim: int
+    bytes_codes: int
+    bytes_flat_float32: int
+    compression_ratio: float
+    build_time_ms: float
+
+
+@dataclass
+class LSHSearchResult:
+    """Output of a FAISS IndexLSH search with exact Hamming distance breakdown."""
+
+    top_k: int
+    returned_ids: list[int]
+    returned_distances: list[int]
+    query_packed_code: np.ndarray  # uint8 (code_size_bytes,)
+    query_bits: np.ndarray  # uint8 (nbits,) values in {0, 1}
+    query_code_string: str
+    all_hamming_distances: np.ndarray  # int32 (N,)
+    ranked_ids: list[int]
+    search_time_ms: float
+    query_embedding: EmbeddingResult
+    query_vector: np.ndarray
+
+
 # ---------------------------------------------------------------------------
 # Embedding Helpers
 # ---------------------------------------------------------------------------
@@ -1113,6 +1152,123 @@ def search_hnsw_index(
         ef_search=ef_s,
         returned_ids=returned_ids,
         returned_scores=returned_scores,
+        search_time_ms=elapsed_ms,
+        query_embedding=query_emb,
+        query_vector=q_vec[0],
+    )
+
+
+# ---------------------------------------------------------------------------
+# LSH Index (IndexLSH)
+# ---------------------------------------------------------------------------
+
+
+def _unpack_lsh_bits(packed: np.ndarray, nbits: int) -> np.ndarray:
+    """Unpack FAISS packed uint8 codes into a (N, nbits) matrix of 0/1 uint8."""
+    # FAISS packs bits little-endian within each byte (bit 0 is LSB of byte 0)
+    unpacked = np.unpackbits(packed, axis=1, bitorder="little")
+    return unpacked[:, :nbits].astype(np.uint8)
+
+
+def build_lsh_index(
+    corpus_texts: list[str],
+    mode: str,
+    nbits: int = 16,
+    target_dim: int | None = None,
+    reduction_method: str = REDUCTION_TRUNCATE,
+) -> LSHIndexArtifact:
+    """Build a FAISS IndexLSH that encodes vectors as binary codes."""
+    labels = [f"Doc {i}" for i in range(len(corpus_texts))]
+    embeddings = embed_texts(
+        corpus_texts,
+        mode=mode,
+        labels=labels,
+        target_dim=target_dim,
+        reduction_method=reduction_method,
+    )
+
+    n_total = len(corpus_texts)
+    dim = embeddings.dim
+    n_bits = max(4, int(nbits))
+    # L2-normalize vectors so random hyperplanes through the origin capture angle cleanly
+    vectors = np.ascontiguousarray(embeddings.vectors, dtype=np.float32)
+
+    t0 = time.perf_counter()
+    index = faiss.IndexLSH(dim, n_bits, True, False)
+    index.train(vectors)
+    index.add(vectors)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    packed = index.sa_encode(vectors).astype(np.uint8)
+    bits = _unpack_lsh_bits(packed, n_bits)
+    code_strings = ["".join(str(int(b)) for b in row) for row in bits]
+
+    code_size_bytes = int(packed.shape[1])
+    bytes_codes = n_total * code_size_bytes
+    bytes_flat_float32 = n_total * dim * 4
+    ratio = bytes_flat_float32 / max(bytes_codes, 1)
+
+    return LSHIndexArtifact(
+        index=index,
+        nbits=n_bits,
+        code_size_bytes=code_size_bytes,
+        uses_normalization=True,
+        corpus_texts=list(corpus_texts),
+        corpus_embeddings=embeddings,
+        stored_vectors=vectors,
+        packed_codes=packed,
+        binary_bits=bits,
+        code_strings=code_strings,
+        ntotal=n_total,
+        dim=dim,
+        bytes_codes=bytes_codes,
+        bytes_flat_float32=bytes_flat_float32,
+        compression_ratio=float(ratio),
+        build_time_ms=elapsed_ms,
+    )
+
+
+def search_lsh_index(
+    artifact: LSHIndexArtifact,
+    query_text: str,
+    top_k: int,
+) -> LSHSearchResult:
+    """Encode the query into a binary code and scan all stored codes via Hamming distance."""
+    mode = artifact.corpus_embeddings.mode
+    query_emb = embed_texts(
+        [query_text],
+        mode=mode,
+        labels=["Query"],
+        target_dim=artifact.dim if artifact.corpus_embeddings.is_compressed else None,
+        reduction_method=artifact.corpus_embeddings.reduction_method or REDUCTION_TRUNCATE,
+        compressor=artifact.corpus_embeddings.compressor,
+    )
+    q_vec = np.ascontiguousarray(query_emb.vectors, dtype=np.float32)
+
+    k = max(1, min(int(top_k), artifact.ntotal))
+    t0 = time.perf_counter()
+    distances, indices = artifact.index.search(q_vec, k)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    q_packed = artifact.index.sa_encode(q_vec).astype(np.uint8)
+    q_bits = _unpack_lsh_bits(q_packed, artifact.nbits)[0]
+    q_code_str = "".join(str(int(b)) for b in q_bits)
+
+    all_hamming = np.sum(artifact.binary_bits != q_bits[None, :], axis=1).astype(np.int32)
+    ranked_ids = [int(i) for i in np.argsort(all_hamming, kind="stable")]
+
+    returned_ids = [int(i) for i in indices[0] if i >= 0]
+    returned_distances = [int(round(float(distances[0][j]))) for j, i in enumerate(indices[0]) if i >= 0]
+
+    return LSHSearchResult(
+        top_k=k,
+        returned_ids=returned_ids,
+        returned_distances=returned_distances,
+        query_packed_code=q_packed[0],
+        query_bits=q_bits,
+        query_code_string=q_code_str,
+        all_hamming_distances=all_hamming,
+        ranked_ids=ranked_ids,
         search_time_ms=elapsed_ms,
         query_embedding=query_emb,
         query_vector=q_vec[0],
