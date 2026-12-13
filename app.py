@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import core
+from lessons.ivf import render_ivf_lesson
 
 # ---------------------------------------------------------------------------
 # Page Config & Design System
@@ -311,6 +312,18 @@ if "minilm_target_dim" not in st.session_state:
     st.session_state.minilm_target_dim = 6
 if "minilm_reduction" not in st.session_state:
     st.session_state.minilm_reduction = core.REDUCTION_TRUNCATE
+LESSON_FLAT = "1. Flat (IndexFlat)"
+LESSON_IVF = "2. IVF Flat (IndexIVFFlat)"
+ACTIVE_LESSONS = [LESSON_FLAT, LESSON_IVF]
+
+if "active_lesson" not in st.session_state:
+    st.session_state.active_lesson = LESSON_FLAT
+
+
+def _load_preset_16() -> None:
+    st.session_state.corpus_text = "\n".join(core.PRESET_CORPUS_16)
+
+
 if "metric_mode" not in st.session_state:
     st.session_state.metric_mode = core.METRIC_COSINE
 
@@ -577,13 +590,18 @@ with st.sidebar:
     st.markdown("---")
 
     st.markdown("**Index Lessons**")
+    selected_lesson = st.radio(
+        "Choose index lesson",
+        options=ACTIVE_LESSONS,
+        index=ACTIVE_LESSONS.index(st.session_state.active_lesson)
+        if st.session_state.active_lesson in ACTIVE_LESSONS
+        else 0,
+        label_visibility="collapsed",
+    )
+    st.session_state.active_lesson = selected_lesson
     st.markdown(
-        """
-        <div class="vl-roadmap-item vl-roadmap-active">1. Flat (IndexFlatIP) &nbsp;·&nbsp; Active</div>
-        <div class="vl-roadmap-item vl-roadmap-soon">2. IVF (IndexIVFFlat) &nbsp;·&nbsp; Coming next</div>
-        <div class="vl-roadmap-item vl-roadmap-soon">3. HNSW (IndexHNSWFlat) &nbsp;·&nbsp; Coming next</div>
-        <div class="vl-roadmap-item vl-roadmap-soon">4. LSH (IndexLSH) &nbsp;·&nbsp; Coming next</div>
-        """,
+        '<div class="vl-roadmap-item vl-roadmap-soon">3. HNSW (IndexHNSWFlat) &nbsp;·&nbsp; Coming next</div>'
+        '<div class="vl-roadmap-item vl-roadmap-soon">4. LSH (IndexLSH) &nbsp;·&nbsp; Coming next</div>',
         unsafe_allow_html=True,
     )
 
@@ -686,11 +704,56 @@ with st.sidebar:
     max_k = max(1, len(corpus_preview))
     top_k = st.slider("Top-K results to retrieve", min_value=1, max_value=max_k, value=min(3, max_k))
 
+    ivf_nlist = 4
+    ivf_nprobe = 1
+    show_exact_baseline = False
+    if selected_lesson == LESSON_IVF:
+        st.markdown("---")
+        st.markdown("**IVF Parameters**")
+        max_nlist = max(2, min(len(corpus_preview), 8))
+        ivf_nlist = st.slider(
+            "Clusters (nlist)",
+            min_value=2,
+            max_value=max_nlist,
+            value=min(4, max_nlist),
+            help="Number of k-means centroids / inverted lists.",
+        )
+        ivf_nprobe = st.slider(
+            "Probed lists (nprobe)",
+            min_value=1,
+            max_value=ivf_nlist,
+            value=1,
+            help="How many closest clusters to search per query.",
+        )
+        show_exact_baseline = st.checkbox(
+            "Compare exact Flat baseline & Recall@K",
+            value=False,
+            help="Optional separate exhaustive Flat search to see if nprobe missed any true neighbors.",
+        )
+        st.button("Load 16-sentence preset (richer clusters)", on_click=_load_preset_16, width="stretch")
+
     st.markdown("---")
     st.button("Reset sample sentences & query", on_click=_reset_defaults, width="stretch")
 
 # ---------------------------------------------------------------------------
-# Hero Header
+# Route to Active Index Lesson
+# ---------------------------------------------------------------------------
+
+if selected_lesson == LESSON_IVF:
+    render_ivf_lesson(
+        selected_mode=selected_mode,
+        selected_metric=selected_metric,
+        target_dim=target_dim,
+        reduction_method=reduction_method,
+        top_k=top_k,
+        nlist=ivf_nlist,
+        nprobe=ivf_nprobe,
+        show_exact_baseline=show_exact_baseline,
+    )
+    st.stop()
+
+# ---------------------------------------------------------------------------
+# Lesson 01 — Flat Index Hero Header
 # ---------------------------------------------------------------------------
 
 metric_meta = core.METRIC_METADATA[selected_metric]

@@ -120,6 +120,20 @@ DEFAULT_CORPUS_ITEMS: list[dict[str, str]] = [
 
 DEFAULT_CORPUS = [item["text"] for item in DEFAULT_CORPUS_ITEMS]
 
+EXTRA_CORPUS_16_ITEMS: list[dict[str, str]] = [
+    {"topic": "Pets", "text": "Our rescue cat enjoys napping near the warm living room window."},
+    {"topic": "Pets", "text": "Training a young beagle puppy requires patience and tasty treats."},
+    {"topic": "Food", "text": "Crispy wood-fired pizza topped with fresh mozzarella and pepperoni."},
+    {"topic": "Food", "text": "Spicy vegetable curry served hot over fragrant jasmine rice."},
+    {"topic": "Space", "text": "The Mars rover collects rock samples inside an ancient crater."},
+    {"topic": "Space", "text": "Astronomers spotted a distant exoplanet orbiting a dim red star."},
+    {"topic": "Travel", "text": "Backpacking along rugged mountain trails offers breathtaking views."},
+    {"topic": "Travel", "text": "The night ferry arrives at the quiet harbor town before sunrise."},
+]
+
+PRESET_CORPUS_16_ITEMS = DEFAULT_CORPUS_ITEMS + EXTRA_CORPUS_16_ITEMS
+PRESET_CORPUS_16 = [item["text"] for item in PRESET_CORPUS_16_ITEMS]
+
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
@@ -226,7 +240,7 @@ class PairCalculation:
 
 @dataclass
 class FlatSearchResult:
-    """Output of a FAISS IndexFlatIP search with full teaching telemetry."""
+    """Output of a FAISS Flat search with full teaching telemetry."""
 
     top_k: int
     returned_ids: list[int]
@@ -235,6 +249,52 @@ class FlatSearchResult:
     ranked_ids: list[int]
     search_time_ms: float
     query_embedding: EmbeddingResult
+
+
+@dataclass
+class IVFIndexArtifact:
+    """Built FAISS IndexIVFFlat plus exact centroids and inverted list membership."""
+
+    index: faiss.IndexIVFFlat
+    quantizer: faiss.Index
+    metric: str
+    faiss_metric_type: int
+    uses_normalization: bool
+    higher_is_better: bool
+    nlist: int
+    corpus_texts: list[str]
+    corpus_embeddings: EmbeddingResult
+    stored_vectors: np.ndarray  # float32 (N, D) in active search space
+    centroids: np.ndarray  # float32 (nlist, D)
+    doc_cluster_ids: list[int]
+    list_members: dict[int, list[int]]
+    ntotal: int
+    dim: int
+    bytes_centroids: int
+    bytes_vectors: int
+    bytes_ids: int
+    total_bytes: int
+    build_time_ms: float
+
+
+@dataclass
+class IVFSearchResult:
+    """Output of a FAISS IndexIVFFlat search with probe & candidate telemetry."""
+
+    top_k: int
+    nprobe: int
+    returned_ids: list[int]
+    returned_scores: list[float]
+    centroid_scores: np.ndarray  # float32 (nlist,)
+    centroid_ranked_ids: list[int]
+    probed_list_ids: list[int]
+    skipped_list_ids: list[int]
+    probed_doc_ids: list[int]
+    candidate_scores: dict[int, float]
+    candidate_ranked_ids: list[int]
+    search_time_ms: float
+    query_embedding: EmbeddingResult
+    query_vector: np.ndarray  # active search space vector (normalized or raw)
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +681,194 @@ def compute_pair_calculation(
         cosine_similarity=float(cosine),
         is_subset=is_subset,
     )
+
+
+# ---------------------------------------------------------------------------
+# IVF Flat Index (IndexIVFFlat)
+# ---------------------------------------------------------------------------
+
+
+def build_ivf_index(
+    corpus_texts: list[str],
+    mode: str,
+    nlist: int = 4,
+    target_dim: int | None = None,
+    reduction_method: str = REDUCTION_TRUNCATE,
+    metric: str = METRIC_COSINE,
+) -> IVFIndexArtifact:
+    """Train and populate a FAISS IndexIVFFlat index."""
+    if metric not in METRIC_METADATA:
+        raise ValueError(f"Unsupported metric: {metric}")
+    meta = METRIC_METADATA[metric]
+
+    labels = [f"Doc {i}" for i in range(len(corpus_texts))]
+    embeddings = embed_texts(
+        corpus_texts,
+        mode=mode,
+        labels=labels,
+        target_dim=target_dim,
+        reduction_method=reduction_method,
+    )
+
+    n_total = len(corpus_texts)
+    dim = embeddings.dim
+    k_lists = max(1, min(int(nlist), n_total))
+    uses_norm = bool(meta["uses_normalization"])
+    source_vecs = embeddings.vectors if uses_norm else embeddings.raw_vectors
+    vectors = np.ascontiguousarray(source_vecs, dtype=np.float32)
+
+    t0 = time.perf_counter()
+    if metric == METRIC_L2:
+        quantizer: faiss.Index = faiss.IndexFlatL2(dim)
+        faiss_metric = faiss.METRIC_L2
+    else:
+        quantizer = faiss.IndexFlatIP(dim)
+        faiss_metric = faiss.METRIC_INNER_PRODUCT
+
+    index = faiss.IndexIVFFlat(quantizer, dim, k_lists, faiss_metric)
+    # Keep k-means quiet and valid for small teaching corpora
+    index.cp.min_points_per_centroid = 1
+    index.cp.max_points_per_centroid = 1000
+    index.cp.seed = 42
+    index.train(vectors)
+    index.add(vectors)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Read exact centroids learned by FAISS k-means
+    centroids = quantizer.reconstruct_n(0, k_lists).astype(np.float32)
+    # Assign each doc ID to its nearest centroid using the exact quantizer
+    _, assigned = quantizer.search(vectors, 1)
+    doc_cluster_ids = [int(assigned[i][0]) for i in range(n_total)]
+
+    list_members: dict[int, list[int]] = {cid: [] for cid in range(k_lists)}
+    for doc_id, cid in enumerate(doc_cluster_ids):
+        list_members.setdefault(cid, []).append(doc_id)
+
+    bytes_centroids = k_lists * dim * 4
+    bytes_vectors = n_total * dim * 4
+    bytes_ids = n_total * 8  # int64 doc IDs stored in inverted lists
+    total_bytes = bytes_centroids + bytes_vectors + bytes_ids
+
+    return IVFIndexArtifact(
+        index=index,
+        quantizer=quantizer,
+        metric=metric,
+        faiss_metric_type=faiss_metric,
+        uses_normalization=uses_norm,
+        higher_is_better=bool(meta["higher_is_better"]),
+        nlist=k_lists,
+        corpus_texts=list(corpus_texts),
+        corpus_embeddings=embeddings,
+        stored_vectors=vectors,
+        centroids=centroids,
+        doc_cluster_ids=doc_cluster_ids,
+        list_members=list_members,
+        ntotal=n_total,
+        dim=dim,
+        bytes_centroids=bytes_centroids,
+        bytes_vectors=bytes_vectors,
+        bytes_ids=bytes_ids,
+        total_bytes=total_bytes,
+        build_time_ms=elapsed_ms,
+    )
+
+
+def search_ivf_index(
+    artifact: IVFIndexArtifact,
+    query_text: str,
+    top_k: int,
+    nprobe: int = 1,
+) -> IVFSearchResult:
+    """Probe top-nprobe inverted lists in FAISS IndexIVFFlat and return telemetry."""
+    mode = artifact.corpus_embeddings.mode
+    query_emb = embed_texts(
+        [query_text],
+        mode=mode,
+        labels=["Query"],
+        target_dim=artifact.dim if artifact.corpus_embeddings.is_compressed else None,
+        reduction_method=artifact.corpus_embeddings.reduction_method or REDUCTION_TRUNCATE,
+        compressor=artifact.corpus_embeddings.compressor,
+    )
+    q_source = query_emb.vectors if artifact.uses_normalization else query_emb.raw_vectors
+    q_vec = np.ascontiguousarray(q_source, dtype=np.float32)
+
+    actual_nprobe = max(1, min(int(nprobe), artifact.nlist))
+    k = max(1, min(int(top_k), artifact.ntotal))
+    artifact.index.nprobe = actual_nprobe
+
+    t0 = time.perf_counter()
+    distances, indices = artifact.index.search(q_vec, k)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Score ALL centroids explicitly for teaching transparency
+    if artifact.metric == METRIC_L2:
+        c_diff = artifact.centroids - q_vec[0]
+        centroid_scores = np.sqrt(np.sum(c_diff * c_diff, axis=1)).astype(np.float32)
+        centroid_ranked_ids = [int(i) for i in np.argsort(centroid_scores, kind="stable")]
+        returned_scores = [
+            float(np.sqrt(max(0.0, float(distances[0][j]))))
+            for j, i in enumerate(indices[0])
+            if i >= 0
+        ]
+    else:
+        centroid_scores = (artifact.centroids @ q_vec[0]).astype(np.float32)
+        centroid_ranked_ids = [int(i) for i in np.argsort(-centroid_scores, kind="stable")]
+        returned_scores = [
+            float(distances[0][j]) for j, i in enumerate(indices[0]) if i >= 0
+        ]
+
+    probed_list_ids = centroid_ranked_ids[:actual_nprobe]
+    skipped_list_ids = centroid_ranked_ids[actual_nprobe:]
+
+    probed_doc_ids: list[int] = []
+    for cid in probed_list_ids:
+        probed_doc_ids.extend(artifact.list_members.get(cid, []))
+
+    candidate_scores: dict[int, float] = {}
+    for doc_id in probed_doc_ids:
+        v = artifact.stored_vectors[doc_id]
+        if artifact.metric == METRIC_L2:
+            d_val = float(np.sqrt(np.sum((v - q_vec[0]) ** 2)))
+        else:
+            d_val = float(np.dot(v, q_vec[0]))
+        candidate_scores[doc_id] = d_val
+
+    if artifact.metric == METRIC_L2:
+        candidate_ranked_ids = sorted(probed_doc_ids, key=lambda i: (candidate_scores[i], i))
+    else:
+        candidate_ranked_ids = sorted(probed_doc_ids, key=lambda i: (-candidate_scores[i], i))
+
+    returned_ids = [int(i) for i in indices[0] if i >= 0]
+
+    return IVFSearchResult(
+        top_k=k,
+        nprobe=actual_nprobe,
+        returned_ids=returned_ids,
+        returned_scores=returned_scores,
+        centroid_scores=centroid_scores,
+        centroid_ranked_ids=centroid_ranked_ids,
+        probed_list_ids=probed_list_ids,
+        skipped_list_ids=skipped_list_ids,
+        probed_doc_ids=probed_doc_ids,
+        candidate_scores=candidate_scores,
+        candidate_ranked_ids=candidate_ranked_ids,
+        search_time_ms=elapsed_ms,
+        query_embedding=query_emb,
+        query_vector=q_vec[0],
+    )
+
+
+def compute_exact_recall(
+    returned_ids: list[int],
+    exact_ranked_ids: list[int],
+    k: int,
+) -> float:
+    """Compute Recall@K of returned IDs against exact Flat top-K IDs."""
+    k_eff = max(1, min(k, len(exact_ranked_ids)))
+    exact_set = set(exact_ranked_ids[:k_eff])
+    if not exact_set:
+        return 0.0
+    return len(set(returned_ids[:k_eff]) & exact_set) / len(exact_set)
 
 
 # ---------------------------------------------------------------------------
