@@ -134,6 +134,56 @@ EXTRA_CORPUS_16_ITEMS: list[dict[str, str]] = [
 PRESET_CORPUS_16_ITEMS = DEFAULT_CORPUS_ITEMS + EXTRA_CORPUS_16_ITEMS
 PRESET_CORPUS_16 = [item["text"] for item in PRESET_CORPUS_16_ITEMS]
 
+EXTRA_CORPUS_40_ITEMS: list[dict[str, str]] = [
+    # Pets (+10)
+    {"topic": "Pets", "text": "The curious kitten batted softly at a dangling feather toy."},
+    {"topic": "Pets", "text": "Dogs need daily walks and fresh water to stay healthy."},
+    {"topic": "Pets", "text": "Our parrot mimics morning alarm sounds from the kitchen."},
+    {"topic": "Pets", "text": "She adopted a gentle senior hound from the animal shelter."},
+    {"topic": "Pets", "text": "Hamsters love running on squeaky wheels late at night."},
+    {"topic": "Pets", "text": "The border collie herded sheep cleanly across the hillside."},
+    {"topic": "Pets", "text": "Goldfish swim calmly around plastic plants in the glass tank."},
+    {"topic": "Pets", "text": "Regular vet checkups keep indoor cats safe and active."},
+    {"topic": "Pets", "text": "A tiny dachshund barked excitedly at the mail carrier."},
+    {"topic": "Pets", "text": "Brushing a fluffy rabbit helps prevent tangled winter fur."},
+    # Food (+10)
+    {"topic": "Food", "text": "Warm cinnamon pancakes drizzled with pure maple syrup."},
+    {"topic": "Food", "text": "He simmered rich ramen broth with mushrooms and soft eggs."},
+    {"topic": "Food", "text": "Grilled salmon seasoned with lemon zest and fresh dill."},
+    {"topic": "Food", "text": "Crispy French fries dipped in tangy homemade garlic aioli."},
+    {"topic": "Food", "text": "Fresh mango smoothie blended with yogurt and a pinch of mint."},
+    {"topic": "Food", "text": "Dark chocolate brownies baked until fudgy in the center."},
+    {"topic": "Food", "text": "Crunchy garden salad tossed with cucumbers and feta cheese."},
+    {"topic": "Food", "text": "Steaming bowls of lentil soup tasted great on a rainy night."},
+    {"topic": "Food", "text": "Avocado toast topped with chili flakes and a poached egg."},
+    {"topic": "Food", "text": "Handmade dumplings steamed gently inside a bamboo basket."},
+    # Space (+10)
+    {"topic": "Space", "text": "The James Webb telescope captures infrared light from early galaxies."},
+    {"topic": "Space", "text": "Saturn rings consist of billions of sparkling ice particles."},
+    {"topic": "Space", "text": "Solar flares can disrupt radio signals and GPS navigation."},
+    {"topic": "Space", "text": "Comets develop glowing tails as they approach the warm Sun."},
+    {"topic": "Space", "text": "Black holes bend nearby spacetime with extreme gravity."},
+    {"topic": "Space", "text": "Lunar landers test autonomous navigation near crater rims."},
+    {"topic": "Space", "text": "Engineers calibrate antennas for deep space probe telemetry."},
+    {"topic": "Space", "text": "Jupiter shows swirling storm bands and a giant red spot."},
+    {"topic": "Space", "text": "Microgravity research aboard the station studies bone density."},
+    {"topic": "Space", "text": "Reusable boosters land vertically on floating ocean barges."},
+    # Travel (+10)
+    {"topic": "Travel", "text": "A morning stroll through cobblestone streets revealed hidden cafes."},
+    {"topic": "Travel", "text": "We rented a kayak to paddle across the calm emerald lagoon."},
+    {"topic": "Travel", "text": "Direct overnight buses connect major coastal cities affordably."},
+    {"topic": "Travel", "text": "Packing light carry-on luggage speeds up airport security."},
+    {"topic": "Travel", "text": "Cherry blossoms framed the quiet temple garden in spring."},
+    {"topic": "Travel", "text": "Guided desert safaris end with stargazing beside a campfire."},
+    {"topic": "Travel", "text": "The historic cable car climbs steeply up the foggy hillside."},
+    {"topic": "Travel", "text": "Travelers exchanged local currency before boarding the express train."},
+    {"topic": "Travel", "text": "Autumn foliage turns the national park valley brilliant orange."},
+    {"topic": "Travel", "text": "A cozy mountain cabin offered panoramic sunrise views."},
+]
+
+PRESET_CORPUS_56_ITEMS = PRESET_CORPUS_16_ITEMS + EXTRA_CORPUS_40_ITEMS
+PRESET_CORPUS_56 = [item["text"] for item in PRESET_CORPUS_56_ITEMS]
+
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
@@ -295,6 +345,47 @@ class IVFSearchResult:
     search_time_ms: float
     query_embedding: EmbeddingResult
     query_vector: np.ndarray  # active search space vector (normalized or raw)
+
+
+@dataclass
+class HNSWIndexArtifact:
+    """Built FAISS IndexHNSWFlat plus exact stored graph structure."""
+
+    index: faiss.IndexHNSWFlat
+    metric: str
+    uses_normalization: bool
+    higher_is_better: bool
+    m: int
+    ef_construction: int
+    corpus_texts: list[str]
+    corpus_embeddings: EmbeddingResult
+    stored_vectors: np.ndarray  # float32 (N, D)
+    entry_point: int
+    max_level: int
+    node_levels: list[int]  # max layer index per node (0-based)
+    layer_nodes: dict[int, list[int]]  # layer -> sorted list of doc IDs present
+    edges_by_layer: dict[int, list[tuple[int, int]]]  # directed/unique undirected pairs
+    neighbors_by_layer: dict[int, dict[int, list[int]]]  # layer -> node -> neighbor IDs
+    degrees_layer0: list[int]
+    ntotal: int
+    dim: int
+    bytes_vectors: int
+    bytes_graph_links: int
+    total_bytes: int
+    build_time_ms: float
+
+
+@dataclass
+class HNSWSearchResult:
+    """Output of a FAISS IndexHNSWFlat search (no fabricated internal hops)."""
+
+    top_k: int
+    ef_search: int
+    returned_ids: list[int]
+    returned_scores: list[float]
+    search_time_ms: float
+    query_embedding: EmbeddingResult
+    query_vector: np.ndarray
 
 
 # ---------------------------------------------------------------------------
@@ -869,6 +960,163 @@ def compute_exact_recall(
     if not exact_set:
         return 0.0
     return len(set(returned_ids[:k_eff]) & exact_set) / len(exact_set)
+
+
+# ---------------------------------------------------------------------------
+# HNSW Index (IndexHNSWFlat)
+# ---------------------------------------------------------------------------
+
+
+def build_hnsw_index(
+    corpus_texts: list[str],
+    mode: str,
+    m: int = 4,
+    ef_construction: int = 16,
+    target_dim: int | None = None,
+    reduction_method: str = REDUCTION_TRUNCATE,
+    metric: str = METRIC_COSINE,
+) -> HNSWIndexArtifact:
+    """Build a FAISS IndexHNSWFlat and extract real stored graph layers & links."""
+    if metric not in METRIC_METADATA:
+        raise ValueError(f"Unsupported metric: {metric}")
+    meta = METRIC_METADATA[metric]
+
+    labels = [f"Doc {i}" for i in range(len(corpus_texts))]
+    embeddings = embed_texts(
+        corpus_texts,
+        mode=mode,
+        labels=labels,
+        target_dim=target_dim,
+        reduction_method=reduction_method,
+    )
+
+    n_total = len(corpus_texts)
+    dim = embeddings.dim
+    m_val = max(2, int(m))
+    ef_c = max(4, int(ef_construction))
+    uses_norm = bool(meta["uses_normalization"])
+    source_vecs = embeddings.vectors if uses_norm else embeddings.raw_vectors
+    vectors = np.ascontiguousarray(source_vecs, dtype=np.float32)
+
+    faiss_metric = faiss.METRIC_L2 if metric == METRIC_L2 else faiss.METRIC_INNER_PRODUCT
+
+    t0 = time.perf_counter()
+    index = faiss.IndexHNSWFlat(dim, m_val, faiss_metric)
+    index.hnsw.efConstruction = ef_c
+    index.add(vectors)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    hnsw = index.hnsw
+    entry_point = int(hnsw.entry_point)
+    max_level = max(0, int(hnsw.max_level))
+
+    raw_levels = faiss.vector_to_array(hnsw.levels)
+    # FAISS stores (max_layer + 1) in hnsw.levels
+    node_levels = [max(0, int(raw_levels[i]) - 1) for i in range(n_total)]
+
+    offsets = faiss.vector_to_array(hnsw.offsets)
+    neighbors_arr = faiss.vector_to_array(hnsw.neighbors)
+
+    layer_nodes: dict[int, list[int]] = {lv: [] for lv in range(max_level + 1)}
+    neighbors_by_layer: dict[int, dict[int, list[int]]] = {lv: {} for lv in range(max_level + 1)}
+    edges_by_layer: dict[int, list[tuple[int, int]]] = {lv: [] for lv in range(max_level + 1)}
+    edge_sets: dict[int, set[tuple[int, int]]] = {lv: set() for lv in range(max_level + 1)}
+
+    for node_id in range(n_total):
+        node_max_lv = node_levels[node_id]
+        for lv in range(node_max_lv + 1):
+            layer_nodes[lv].append(node_id)
+            begin_buf = int(hnsw.cum_nb_neighbors(lv))
+            end_buf = int(hnsw.cum_nb_neighbors(lv + 1))
+            base = int(offsets[node_id])
+            sl = neighbors_arr[base + begin_buf : base + end_buf]
+            valid_nbrs = [int(nb) for nb in sl if 0 <= int(nb) < n_total]
+            neighbors_by_layer[lv][node_id] = valid_nbrs
+            for nb in valid_nbrs:
+                edge = (min(node_id, nb), max(node_id, nb))
+                if edge not in edge_sets[lv]:
+                    edge_sets[lv].add(edge)
+                    edges_by_layer[lv].append(edge)
+
+    degrees_layer0 = [len(neighbors_by_layer[0].get(i, [])) for i in range(n_total)]
+    bytes_vectors = n_total * dim * 4
+    bytes_graph_links = int(len(neighbors_arr)) * 4
+    total_bytes = bytes_vectors + bytes_graph_links
+
+    return HNSWIndexArtifact(
+        index=index,
+        metric=metric,
+        uses_normalization=uses_norm,
+        higher_is_better=bool(meta["higher_is_better"]),
+        m=m_val,
+        ef_construction=ef_c,
+        corpus_texts=list(corpus_texts),
+        corpus_embeddings=embeddings,
+        stored_vectors=vectors,
+        entry_point=entry_point,
+        max_level=max_level,
+        node_levels=node_levels,
+        layer_nodes=layer_nodes,
+        edges_by_layer=edges_by_layer,
+        neighbors_by_layer=neighbors_by_layer,
+        degrees_layer0=degrees_layer0,
+        ntotal=n_total,
+        dim=dim,
+        bytes_vectors=bytes_vectors,
+        bytes_graph_links=bytes_graph_links,
+        total_bytes=total_bytes,
+        build_time_ms=elapsed_ms,
+    )
+
+
+def search_hnsw_index(
+    artifact: HNSWIndexArtifact,
+    query_text: str,
+    top_k: int,
+    ef_search: int = 16,
+) -> HNSWSearchResult:
+    """Query the FAISS IndexHNSWFlat using efSearch (returns actual Top-K only)."""
+    mode = artifact.corpus_embeddings.mode
+    query_emb = embed_texts(
+        [query_text],
+        mode=mode,
+        labels=["Query"],
+        target_dim=artifact.dim if artifact.corpus_embeddings.is_compressed else None,
+        reduction_method=artifact.corpus_embeddings.reduction_method or REDUCTION_TRUNCATE,
+        compressor=artifact.corpus_embeddings.compressor,
+    )
+    q_source = query_emb.vectors if artifact.uses_normalization else query_emb.raw_vectors
+    q_vec = np.ascontiguousarray(q_source, dtype=np.float32)
+
+    ef_s = max(1, int(ef_search))
+    k = max(1, min(int(top_k), artifact.ntotal))
+    artifact.index.hnsw.efSearch = ef_s
+
+    t0 = time.perf_counter()
+    distances, indices = artifact.index.search(q_vec, k)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    returned_ids = [int(i) for i in indices[0] if i >= 0]
+    if artifact.metric == METRIC_L2:
+        returned_scores = [
+            float(np.sqrt(max(0.0, float(distances[0][j]))))
+            for j, i in enumerate(indices[0])
+            if i >= 0
+        ]
+    else:
+        returned_scores = [
+            float(distances[0][j]) for j, i in enumerate(indices[0]) if i >= 0
+        ]
+
+    return HNSWSearchResult(
+        top_k=k,
+        ef_search=ef_s,
+        returned_ids=returned_ids,
+        returned_scores=returned_scores,
+        search_time_ms=elapsed_ms,
+        query_embedding=query_emb,
+        query_vector=q_vec[0],
+    )
 
 
 # ---------------------------------------------------------------------------

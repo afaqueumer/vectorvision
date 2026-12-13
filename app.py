@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import core
+from lessons.hnsw import render_hnsw_lesson
 from lessons.ivf import render_ivf_lesson
 
 # ---------------------------------------------------------------------------
@@ -314,7 +315,8 @@ if "minilm_reduction" not in st.session_state:
     st.session_state.minilm_reduction = core.REDUCTION_TRUNCATE
 LESSON_FLAT = "1. Flat (IndexFlat)"
 LESSON_IVF = "2. IVF Flat (IndexIVFFlat)"
-ACTIVE_LESSONS = [LESSON_FLAT, LESSON_IVF]
+LESSON_HNSW = "3. HNSW (IndexHNSWFlat)"
+ACTIVE_LESSONS = [LESSON_FLAT, LESSON_IVF, LESSON_HNSW]
 
 if "active_lesson" not in st.session_state:
     st.session_state.active_lesson = LESSON_FLAT
@@ -322,6 +324,10 @@ if "active_lesson" not in st.session_state:
 
 def _load_preset_16() -> None:
     st.session_state.corpus_text = "\n".join(core.PRESET_CORPUS_16)
+
+
+def _load_preset_56() -> None:
+    st.session_state.corpus_text = "\n".join(core.PRESET_CORPUS_56)
 
 
 if "metric_mode" not in st.session_state:
@@ -600,7 +606,6 @@ with st.sidebar:
     )
     st.session_state.active_lesson = selected_lesson
     st.markdown(
-        '<div class="vl-roadmap-item vl-roadmap-soon">3. HNSW (IndexHNSWFlat) &nbsp;·&nbsp; Coming next</div>'
         '<div class="vl-roadmap-item vl-roadmap-soon">4. LSH (IndexLSH) &nbsp;·&nbsp; Coming next</div>',
         unsafe_allow_html=True,
     )
@@ -706,6 +711,9 @@ with st.sidebar:
 
     ivf_nlist = 4
     ivf_nprobe = 1
+    hnsw_m = 4
+    hnsw_efc = 16
+    hnsw_efs = 16
     show_exact_baseline = False
     if selected_lesson == LESSON_IVF:
         st.markdown("---")
@@ -731,6 +739,37 @@ with st.sidebar:
             help="Optional separate exhaustive Flat search to see if nprobe missed any true neighbors.",
         )
         st.button("Load 16-sentence preset (richer clusters)", on_click=_load_preset_16, width="stretch")
+    elif selected_lesson == LESSON_HNSW:
+        st.markdown("---")
+        st.markdown("**HNSW Parameters**")
+        hnsw_m = st.slider(
+            "Neighbors per layer (M)",
+            min_value=2,
+            max_value=16,
+            value=4,
+            help="Max bidirectional links per node on upper layers (Layer 0 allows 2×M).",
+        )
+        hnsw_efc = st.slider(
+            "Build width (efConstruction)",
+            min_value=4,
+            max_value=64,
+            value=16,
+            help="Candidate list size while building the graph.",
+        )
+        hnsw_efs = st.slider(
+            "Query width (efSearch)",
+            min_value=1,
+            max_value=64,
+            value=16,
+            help="Candidate list size while searching (tunable without rebuilding).",
+        )
+        show_exact_baseline = st.checkbox(
+            "Compare exact Flat baseline & Recall@K",
+            value=False,
+            help="Optional separate exhaustive Flat search to check HNSW Recall@K.",
+        )
+        st.button("Load 16-sentence preset", on_click=_load_preset_16, width="stretch")
+        st.button("Load 56-sentence preset (deeper graph)", on_click=_load_preset_56, width="stretch")
 
     st.markdown("---")
     st.button("Reset sample sentences & query", on_click=_reset_defaults, width="stretch")
@@ -748,6 +787,20 @@ if selected_lesson == LESSON_IVF:
         top_k=top_k,
         nlist=ivf_nlist,
         nprobe=ivf_nprobe,
+        show_exact_baseline=show_exact_baseline,
+    )
+    st.stop()
+
+if selected_lesson == LESSON_HNSW:
+    render_hnsw_lesson(
+        selected_mode=selected_mode,
+        selected_metric=selected_metric,
+        target_dim=target_dim,
+        reduction_method=reduction_method,
+        top_k=top_k,
+        m=hnsw_m,
+        ef_construction=hnsw_efc,
+        ef_search=hnsw_efs,
         show_exact_baseline=show_exact_baseline,
     )
     st.stop()
